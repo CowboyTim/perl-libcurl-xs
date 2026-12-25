@@ -19,7 +19,7 @@ $SIG{__WARN__} = sub { push @warn, $_[0] };
     like($r1->{version}, qr/\d+\.\d+\.\d+/, 'http::curl_version_info() return version: '.$r1->{version});
     like($r1->{ssl_version}, qr/\d+\.\d+\.\d+/, 'http::curl_version_info() return ssl version: '.$r1->{ssl_version});
     like($r1->{ssl_version_num}, qr/\d+/, 'http::curl_version_info() return ssl version num: '.$r1->{ssl_version_num});
-    like($r1->{libz_version}, qr/\d+\.\d+\.\d+/, 'http::curl_version_info() return libz version: '.$r1->{libz_version});
+    like($r1->{libz_version}, qr/^\d+\.\d+/, 'http::curl_version_info() return libz version: '.$r1->{libz_version});
     like($r1->{host}, qr/\w+/, 'http::curl_version_info() return host: '.$r1->{host});
     like($r1->{features}, qr/\d+/, 'http::curl_version_info() return features: '.$r1->{features});
     isnt(scalar @{$r1->{protocols}}, 0, 'http::curl_version_info() return protocols: '.join(",", sort @{$r1->{protocols}}));

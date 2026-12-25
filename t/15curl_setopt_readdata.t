@@ -18,6 +18,8 @@ $k |= http::curl_easy_setopt($e, http::CURLOPT_PUT(), 1);
 $k |= http::curl_easy_setopt($e, http::CURLOPT_VERBOSE(), 0);
 $k |= http::curl_easy_setopt($e, http::CURLOPT_NOBODY(), 1);
 $k |= http::curl_easy_setopt($e, http::CURLOPT_HEADER(), 0);
+# the body goes to a sink, not to STDOUT (that would break the TAP output)
+$k |= http::curl_easy_setopt($e, http::CURLOPT_WRITEFUNCTION(), sub { length $_[1] });
 $k |= http::curl_easy_setopt($e, http::CURLOPT_UPLOAD(), 1);
 is($k, http::CURLE_OK(), 'http::curl_easy_setopt() return CURLE_OK string');
 $k |= http::curl_easy_perform($e);

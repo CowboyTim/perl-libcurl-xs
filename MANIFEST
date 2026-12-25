@@ -48,3 +48,4 @@ t/15curl_setopt_readdata.t
 t/15curl_setopt_share.t
 t/15curl_setopt_ssh_keyfunction.t
 t/16curl_wantarray_tests.t
+t/17curl_filehandles.t

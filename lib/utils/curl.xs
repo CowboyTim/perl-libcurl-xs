@@ -55,7 +55,103 @@ typedef struct {
     SV *errbuffer;
     SV *fd_stderr_sv;
     struct curl_slist *headers_slist;
+    /* the FILE * given to curl for a Perl file handle (READDATA, WRITEDATA,
+     * HEADERDATA by callback index, and STDERR): ours, closed when replaced, at a
+     * reset and at the cleanup */
+    FILE *fps[MAX_CB];
+    FILE *fp_stderr;
 } p_curl_easy;
+
+static FILE *fd_to_FILE(int fd, const char *mode);
+
+/* sv_to_FILE: a FILE * of its own for a Perl file handle (a glob ref): a dup() of
+ * its descriptor, so closing it leaves the Perl handle open. Output ("w") is
+ * unbuffered: nothing waits in a buffer that is never flushed, and what Perl had
+ * buffered is flushed first. NULL: not a file handle, or no descriptor. */
+static FILE *sv_to_FILE(pTHX_ SV *dt, const char *mode){
+    if(!dt || !SvROK(dt) || SvTYPE(SvRV(dt)) != SVt_PVGV)
+        return NULL;
+    IO *io = GvIO((GV *)SvRV(dt));
+    if(!io)
+        return NULL;
+    PerlIO *pio = *mode == 'r' ? IoIFP(io) : (IoOFP(io) ? IoOFP(io) : IoIFP(io));
+    if(!pio)
+        return NULL;
+    if(*mode != 'r')
+        PerlIO_flush(pio);
+    int fd = PerlIO_fileno(pio);
+    if(fd < 0)
+        return NULL;
+    return fd_to_FILE(fd, mode);
+}
+
+/* fd_to_FILE: a FILE * on a dup() of fd, unbuffered for output */
+static FILE *fd_to_FILE(int fd, const char *mode){
+    int nfd = dup(fd);
+    if(nfd < 0)
+        return NULL;
+    FILE *fp = fdopen(nfd, mode);
+    if(!fp){
+        close(nfd);
+        return NULL;
+    }
+    if(*mode != 'r')
+        setvbuf(fp, NULL, _IONBF, 0);
+    return fp;
+}
+
+/* fp_set: our FILE * in a slot, the one before closed */
+static void fp_set(FILE **slot, FILE *fp){
+    if(*slot && *slot != fp)
+        fclose(*slot);
+    *slot = fp;
+}
+
+/* the mode of the FILE * of a callback index's DATA option */
+static const char *fp_mode(int cb_indx){
+    return cb_indx == CB_READFUNCTION ? "r" : "w";
+}
+
+/* easy_release: everything a handle's private struct holds (Perl values, FILEs,
+ * the header list), for the cleanup and for curl_easy_reset(), which forgets
+ * every option */
+static void easy_release(pTHX_ p_curl_easy *p){
+    if(p->errbuffer){
+        SvREFCNT_dec(p->errbuffer);
+        p->errbuffer = NULL;
+    }
+    if(p->postfields){
+        SvREFCNT_dec(p->postfields);
+        p->postfields = NULL;
+    }
+    if(p->private){
+        SvREFCNT_dec(p->private);
+        p->private = NULL;
+    }
+    if(p->curlu){
+        SvREFCNT_dec(p->curlu);
+        p->curlu = NULL;
+    }
+    if(p->fd_stderr_sv){
+        SvREFCNT_dec(p->fd_stderr_sv);
+        p->fd_stderr_sv = NULL;
+    }
+    if(p->headers_slist){
+        curl_slist_free_all(p->headers_slist);
+        p->headers_slist = NULL;
+    }
+    for(int f=0; f<MAX_CB; f++){
+        p_curl_cb *cbe = &p->cbs[f];
+        if(cbe->cb)
+            SvREFCNT_dec(cbe->cb);
+        if(cbe->cd)
+            SvREFCNT_dec(cbe->cd);
+        cbe->cb = NULL;
+        cbe->cd = NULL;
+        fp_set(&p->fps[f], NULL);
+    }
+    fp_set(&p->fp_stderr, NULL);
+}
 
 static int curl_debugfunction_cb(CURL *handle, curl_infotype type, char *data, size_t size, void *userp){
     dTHX;
@@ -1071,46 +1167,8 @@ void L_curl_easy_cleanup(SV *e_http=NULL)
         // free ptr
         if(r == CURLE_OK && p){
             //printf("destroy_easy_cbs: %p, %p\n", (CURL *)THIS(e_http), p);
-            // clear possible CURLOPT_ERRORBUFFER
-            if(((p_curl_easy *)p)->errbuffer){
-                //printf("destroy_easy_errbuffer: %p, %p\n", (CURL *)THIS(e_http), p);
-                SvREFCNT_dec(((p_curl_easy *)p)->errbuffer);
-                ((p_curl_easy *)p)->errbuffer = NULL;
-            }
-            if(((p_curl_easy *)p)->postfields){
-                //printf("destroy_easy_postfields: %p, %p\n", (CURL *)THIS(e_http), p);
-                SvREFCNT_dec(((p_curl_easy *)p)->postfields);
-                ((p_curl_easy *)p)->postfields = NULL;
-            }
-            if(((p_curl_easy *)p)->private){
-                //printf("destroy_easy_private: %p, %p\n", (CURL *)THIS(e_http), p);
-                SvREFCNT_dec(((p_curl_easy *)p)->private);
-                ((p_curl_easy *)p)->private = NULL;
-            }
-            if(((p_curl_easy *)p)->curlu){
-                //printf("destroy_easy_curlu: %p, %p\n", (CURL *)THIS(e_http), p);
-                SvREFCNT_dec(((p_curl_easy *)p)->curlu);
-                ((p_curl_easy *)p)->curlu = NULL;
-            }
-            if(((p_curl_easy *)p)->fd_stderr_sv){
-                //printf("destroy_easy_fd_stderr_sv: %p, %p\n", (CURL *)THIS(e_http), p);
-                SvREFCNT_dec(((p_curl_easy *)p)->fd_stderr_sv);
-                ((p_curl_easy *)p)->fd_stderr_sv = NULL;
-            }
-            if(((p_curl_easy *)p)->headers_slist){
-                //printf("destroy_easy_headers_slist: %p, %p\n", (CURL *)THIS(e_http), p);
-                curl_slist_free_all(((p_curl_easy *)p)->headers_slist);
-                ((p_curl_easy *)p)->headers_slist = NULL;
-            }
+            easy_release(aTHX_ (p_curl_easy *)p);
             ((p_curl_easy *)p)->curle = NULL; // we're about to free ourself (DESTROY SV)
-            for(int f=0; f<MAX_CB; f++){
-                p_curl_cb *cbe = &((p_curl_easy *)p)->cbs[f];
-                //printf("destroy_easy_cb: %d, %p, %p\n", f, cbe->cb, cbe->cd);
-                if(cbe->cb)
-                    SvREFCNT_dec(cbe->cb);
-                if(cbe->cd)
-                    SvREFCNT_dec(cbe->cd);
-            }
             Safefree(p);
         }
         SV *sv_e_http = SvRV(e_http);
@@ -1124,7 +1182,15 @@ void L_curl_easy_reset(SV *e_http=NULL)
         dSP;
         if(!THISSvOK(e_http))
             XSRETURN_UNDEF;
+        // curl_easy_reset() forgets every option, CURLOPT_PRIVATE too, which is
+        // our struct: what it held goes, the struct itself is set again
+        void *p = NULL;
+        int r = curl_easy_getinfo((CURL *)THIS(e_http), CURLINFO_PRIVATE, &p);
         curl_easy_reset((CURL *)THIS(e_http));
+        if(r == CURLE_OK && p){
+            easy_release(aTHX_ (p_curl_easy *)p);
+            curl_easy_setopt((CURL *)THIS(e_http), CURLOPT_PRIVATE, p);
+        }
         XSRETURN_UNDEF;
 
 void L_curl_easy_strerror(int code)
@@ -1324,17 +1390,14 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                         GV *gv = (GV *)SvRV(dt);
                         if(!gv || !GvIO(gv))
                             XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                        int fd = PerlIO_fileno(IoIFP(GvIOn(gv)));
-                        if(fd == -1)
+                        FILE *fp = sv_to_FILE(aTHX_ dt, "w");
+                        if(!fp)
                             XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                        FILE *fp = fdopen(fd, "r");
-                        if(fp){
-                            r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
-                        } else {
-                            XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                        }
+                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
+                        fp_set(&((p_curl_easy *)p)->fp_stderr, fp);
                     } else {
-                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fdopen(2,"a"));
+                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, stderr);
+                        fp_set(&((p_curl_easy *)p)->fp_stderr, NULL);
                     }
                     f = 1;
                     break;
@@ -1366,16 +1429,11 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                             if(!gv || !GvIO(gv))
                                 XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
                             //printf("CURLOPT_READDATA 2\n");
-                            int fd = PerlIO_fileno(IoIFP(GvIOn(gv)));
-                            if(fd == -1)
+                            FILE *fp = sv_to_FILE(aTHX_ dt, fp_mode(CB_READFUNCTION));
+                            if(!fp)
                                 XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                            FILE *fp = fdopen(fd, "r");
-                            if(fp){
-                                //printf("CURLOPT_READDATA 3 %d\n", fd);
-                                r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
-                            } else {
-                                XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                            }
+                            r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
+                            fp_set(&((p_curl_easy *)p)->fps[CB_READFUNCTION], fp);
                             f = 1;
                         } else {
                             //printf("CURLOPT_READDATA 4 %p\n", ((p_curl_easy *)p)->cbs[CB_READFUNCTION].cd);
@@ -1383,7 +1441,8 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                         }
                     } else {
                         //printf("CURLOPT_READDATA 5 %p\n", ((p_curl_easy *)p)->cbs[CB_READFUNCTION].cd);
-                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fdopen(0,"r"));
+                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, stdin);
+                        fp_set(&((p_curl_easy *)p)->fps[CB_READFUNCTION], NULL);
                         f = 1;
                     }
                     break;
@@ -1415,16 +1474,11 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                             if(!gv || !GvIO(gv))
                                 XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
                             //printf("CURLOPT_WRITEDATA 2\n");
-                            int fd = PerlIO_fileno(IoIFP(GvIOn(gv)));
-                            if(fd == -1)
+                            FILE *fp = sv_to_FILE(aTHX_ dt, fp_mode(CB_WRITEFUNCTION));
+                            if(!fp)
                                 XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                            FILE *fp = fdopen(fd, "r");
-                            if(fp){
-                                //printf("CURLOPT_WRITEDATA 3 %d\n", fd);
-                                r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
-                            } else {
-                                XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                            }
+                            r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
+                            fp_set(&((p_curl_easy *)p)->fps[CB_WRITEFUNCTION], fp);
                             f = 1;
                         } else {
                             //printf("CURLOPT_WRITEDATA 4 %p\n", ((p_curl_easy *)p)->cbs[CB_WRITEFUNCTION].cd);
@@ -1432,7 +1486,8 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                         }
                     } else {
                         //printf("CURLOPT_WRITEDATA 5 %p\n", ((p_curl_easy *)p)->cbs[CB_WRITEFUNCTION].cd);
-                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fdopen(1,"r"));
+                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, stdout);
+                        fp_set(&((p_curl_easy *)p)->fps[CB_WRITEFUNCTION], NULL);
                         f = 1;
                     }
                     break;
@@ -1481,16 +1536,11 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                             if(!gv || !GvIO(gv))
                                 XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
                             //printf("CURLOPT_HEADERDATA 2\n");
-                            int fd = PerlIO_fileno(IoIFP(GvIOn(gv)));
-                            if(fd == -1)
+                            FILE *fp = sv_to_FILE(aTHX_ dt, fp_mode(CB_HEADERFUNCTION));
+                            if(!fp)
                                 XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                            FILE *fp = fdopen(fd, "r");
-                            if(fp){
-                                //printf("CURLOPT_HEADERDATA 3 %d\n", fd);
-                                r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
-                            } else {
-                                XSRETURN_IV(CURLE_BAD_FUNCTION_ARGUMENT);
-                            }
+                            r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fp);
+                            fp_set(&((p_curl_easy *)p)->fps[CB_HEADERFUNCTION], fp);
                             f = 1;
                         } else {
                             //printf("CURLOPT_HEADERDATA 4 %p\n", ((p_curl_easy *)p)->cbs[CB_WRITEFUNCTION].cd);
@@ -1498,7 +1548,8 @@ void L_curl_easy_setopt(SV *e_http=NULL, int c_opt=0, SV *value=&PL_sv_undef)
                         }
                     } else {
                         //printf("CURLOPT_HEADERDATA 5 %p\n", ((p_curl_easy *)p)->cbs[CB_WRITEFUNCTION].cd);
-                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, fdopen(1,"r"));
+                        r = curl_easy_setopt((CURL *)THIS(e_http), c_opt, NULL);
+                        fp_set(&((p_curl_easy *)p)->fps[CB_HEADERFUNCTION], NULL);
                         f = 1;
                     }
                     break;
@@ -1767,6 +1818,17 @@ void L_curl_easy_duphandle(SV *e_http=NULL)
                 SvREFCNT_inc(((p_curl_easy *)old_p)->fd_stderr_sv);
                 ((p_curl_easy *)ptr)->fd_stderr_sv = ((p_curl_easy *)old_p)->fd_stderr_sv;
             }
+            // CURLOPT_STDERR: a FILE * of its own too, not the original's
+            if(((p_curl_easy *)old_p)->fp_stderr){
+                FILE *nfp = fd_to_FILE(fileno(((p_curl_easy *)old_p)->fp_stderr), "w");
+                if(nfp && curl_easy_setopt(c, CURLOPT_STDERR, nfp) == CURLE_OK){
+                    ((p_curl_easy *)ptr)->fp_stderr = nfp;
+                } else {
+                    if(nfp)
+                        fclose(nfp);
+                    curl_easy_setopt(c, CURLOPT_STDERR, stderr);
+                }
+            }
             // copy all callback functions
             for(int f=0; f<MAX_CB; f++){
                 // set NULL, but not needed as we used Newxz()
@@ -1793,7 +1855,24 @@ void L_curl_easy_duphandle(SV *e_http=NULL)
                     SvREFCNT_inc((SV *)cb_orig->cd);
                     ((p_curl_easy *)ptr)->cbs[f].cd = cb_orig->cd;
                     //printf("dup_ptr 2: %d, cd: %p, %p\n", f, cb_orig->cd, ptr);
-                    if(!p_set){
+                    if(!p_set && (f == CB_READFUNCTION || f == CB_WRITEFUNCTION || f == CB_HEADERFUNCTION)){
+                        // no callback: curl's own function uses the DATA as a FILE *, so
+                        // the copy gets a FILE * of its own (or keeps curl's copy of the
+                        // DATA, which is the default when the data is no file handle)
+                        FILE *ofp = ((p_curl_easy *)old_p)->fps[f];
+                        if(ofp){
+                            FILE *nfp = fd_to_FILE(fileno(ofp), fp_mode(f));
+                            if(!nfp || curl_easy_setopt(c, curl_cb_opts[f].d, nfp) != CURLE_OK){
+                                if(nfp)
+                                    fclose(nfp);
+                                easy_release(aTHX_ (p_curl_easy *)ptr);
+                                Safefree(ptr);
+                                curl_easy_cleanup(c);
+                                croak("Problem copying the file handle of callback index: %d", f);
+                            }
+                            ((p_curl_easy *)ptr)->fps[f] = nfp;
+                        }
+                    } else if(!p_set){
                         int e = curl_easy_setopt(c, curl_cb_opts[f].d, ptr);
                         if(e != CURLE_OK){
                             SvREFCNT_dec((SV *)cb_orig->cd);

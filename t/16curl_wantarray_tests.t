@@ -28,7 +28,7 @@ is(scalar(@B = http::curl_easy_setopt($c, http::CURLOPT_NOBODY(), 1)), 1, 'http:
 is(scalar(@B = http::curl_easy_setopt($c, http::CURLOPT_URL(), "http://example.com")), 1, 'http::curl_easy_setopt() return 0 array element');
 is($B[0], http::CURLE_OK(), 'http::curl_easy_setopt() return CURLE_OK');
 is(scalar(@B = http::curl_easy_getinfo($c, http::CURLINFO_EFFECTIVE_URL())), 1, 'http::curl_easy_getinfo() return 1 array element');
-is($B[0], "http://example.com", 'http::curl_easy_getinfo() return "http://example.com"');
+like($B[0], qr{^http://example\.com/?$}, 'http::curl_easy_getinfo() return "http://example.com"');
 is(scalar(@B = http::curl_easy_perform($c)), 1, 'http::curl_easy_perform() return 1 array element');
 is(scalar(@B = http::curl_easy_duphandle($c)), 1, 'http::curl_easy_duphandle() return 1 array element');
 

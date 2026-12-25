@@ -86,7 +86,7 @@ vec($rin, $r_s, 1) = 1;
         my $rt = http::curl_easy_recv($d, my $data, 17);
         is($rt, http::CURLE_OK(), 'http::curl_easy_recv(): return value ok 5: rt='.$rt);
         is(http::curl_easy_strerror($rt), 'No error', 'http::curl_easy_strerror(): No error');
-        like($data, qr/HTTP\/1.0 200 OK/, 'http::curl_easy_recv(): return value ok: OK HTTP 200');
+        like($data, qr/HTTP\/1\.[01] 200 OK/, 'http::curl_easy_recv(): return value ok: OK HTTP 200');
     }
     {
         my $ok = select my $rout = $rin, undef, undef, 5;

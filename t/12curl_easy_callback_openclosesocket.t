@@ -8,8 +8,7 @@ use_ok('utils::curl', qw());
 
 use Fcntl;
 use Fcntl ':mode';
-use Socket;
-use Socket6;
+use Socket qw(:DEFAULT inet_ntop);
 
 my @warns;
 my $warn = 0;
