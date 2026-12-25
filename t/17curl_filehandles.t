@@ -58,6 +58,23 @@ sub slurp { open(my $fh, '<', $_[0]) or return; local $/; return scalar <$fh> }
     like(slurp("$dir/stderr"), qr{GET / HTTP}, 'the verbose output is in the STDERR file');
 }
 
+# the FILE (and its dup of the fd) of a handle is closed when the handle goes
+SKIP: {
+    skip "no /proc/self/fd", 1 unless -d "/proc/self/fd";
+    sub fds { my @f = glob("/proc/self/fd/*"); return scalar @f }
+    open(my $fh, '>', "$dir/many") or die;
+    my $n = fds();
+    for (1..20){
+        my $e = http::curl_easy_init();
+        http::curl_easy_setopt($e, http::CURLOPT_WRITEDATA(), $fh);
+        http::curl_easy_setopt($e, http::CURLOPT_HEADERDATA(), $fh);
+        http::curl_easy_setopt($e, http::CURLOPT_STDERR(), $fh);
+        my $d = http::curl_easy_duphandle($e);
+        http::curl_easy_reset($d);
+    }
+    is(fds(), $n, 'no file descriptors left open by gone handles');
+}
+
 # duphandle of a handle with a WRITEDATA file: both write to it
 {
     my $e = http::curl_easy_init();
@@ -109,6 +126,36 @@ sub slurp { open(my $fh, '<', $_[0]) or return; local $/; return scalar <$fh> }
     undef $e;
     close($wfh);
     is(slurp("$dir/reset"), $body, 'the file got only the body from before the reset');
+}
+
+# a multi handle: the handles stay added until removed, its cleanup releases them
+{
+    use Scalar::Util qw(weaken);
+    my $m = http::curl_multi_init();
+    my @got;
+    my @e = map {
+        my $i = $_;
+        my $e = http::curl_easy_init();
+        http::curl_easy_setopt($e, http::CURLOPT_URL(), $url);
+        http::curl_easy_setopt($e, http::CURLOPT_WRITEFUNCTION(), sub { $got[$i] .= $_[1]; length $_[1] });
+        is(http::curl_multi_add_handle($m, $e), http::CURLM_OK(), "multi: add handle $i");
+        $e
+    } 0..2;
+    is_deeply(http::curl_multi_get_handles($m), \@e, 'multi: the handles in the order added');
+    http::curl_multi_perform($m, my $running);
+    while($running){
+        http::curl_multi_poll($m, undef, 1000, my $n);
+        http::curl_multi_perform($m, $running);
+    }
+    is_deeply(\@got, [$body, $body, $body], 'multi: three bodies');
+    is(http::curl_easy_cleanup($e[1]), undef, 'multi: an easy handle cleaned up while added');
+    is_deeply(http::curl_multi_get_handles($m), [$e[0], $e[2]], 'multi: it left the multi handle');
+    my @w = @e;
+    weaken($_) for @w;
+    @e = ();
+    ok(defined $w[0] && defined $w[2], 'multi: the multi handle keeps the added ones');
+    is(http::curl_multi_cleanup($m), http::CURLM_OK(), 'multi: cleanup');
+    ok(!defined $w[0] && !defined $w[2], 'multi: the cleanup released them');
 }
 
 done_testing();

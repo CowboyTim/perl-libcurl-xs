@@ -60,7 +60,68 @@ typedef struct {
      * reset and at the cleanup */
     FILE *fps[MAX_CB];
     FILE *fp_stderr;
+    /* the multi handle this one was added to, and the list of all handles that
+     * are in one (curl_multi_get_handles() is only in libcurl >= 8.4) */
+    CURLM *multi;
+    void *m_prev;
+    void *m_next;
 } p_curl_easy;
+
+/* in the order they were added, as curl_multi_get_handles() gives them */
+static p_curl_easy *in_multi = NULL;
+static p_curl_easy *in_multi_last = NULL;
+
+static void multi_link(p_curl_easy *p, CURLM *m){
+    p->multi  = m;
+    p->m_next = NULL;
+    p->m_prev = in_multi_last;
+    if(in_multi_last)
+        in_multi_last->m_next = p;
+    else
+        in_multi = p;
+    in_multi_last = p;
+}
+
+static void multi_unlink(p_curl_easy *p){
+    if(!p->multi)
+        return;
+    if(p->m_prev)
+        ((p_curl_easy *)p->m_prev)->m_next = p->m_next;
+    else
+        in_multi = p->m_next;
+    if(p->m_next)
+        ((p_curl_easy *)p->m_next)->m_prev = p->m_prev;
+    else
+        in_multi_last = p->m_prev;
+    p->multi  = NULL;
+    p->m_prev = NULL;
+    p->m_next = NULL;
+}
+
+/* multi_release_all: removes every easy handle from a multi handle (before its
+ * cleanup) and drops the reference curl_multi_add_handle() took on it */
+static void multi_release_all(pTHX_ CURLM *m){
+    p_curl_easy *p = in_multi;
+    while(p){
+        p_curl_easy *next = p->m_next;
+        if(p->multi == m){
+            multi_unlink(p);
+            if(p->curle){
+                curl_multi_remove_handle(m, (CURL *)INT2PTR(void *, SvIV(p->curle)));
+                SvREFCNT_dec(p->curle); // may free p
+            }
+        }
+        p = next;
+    }
+}
+
+/* multi_leave: an easy handle that is cleaned up while still in a multi handle */
+static void multi_leave(p_curl_easy *p, CURL *c){
+    if(!p->multi)
+        return;
+    curl_multi_remove_handle(p->multi, c);
+    multi_unlink(p);
+}
 
 static FILE *fd_to_FILE(int fd, const char *mode);
 
@@ -1161,6 +1222,11 @@ void L_curl_easy_cleanup(SV *e_http=NULL)
         // fetch ptr to private
         void *p = NULL;
         int r = curl_easy_getinfo((CURL *)THIS(e_http), CURLINFO_PRIVATE, &p);
+        if(r == CURLE_OK && p && ((p_curl_easy *)p)->multi){
+            // still in a multi handle: out of it, and the reference it held
+            multi_leave((p_curl_easy *)p, (CURL *)THIS(e_http));
+            SvREFCNT_dec(SvRV(e_http));
+        }
         curl_easy_setopt((CURL *)THIS(e_http), CURLOPT_PRIVATE, NULL);
         // cleanup
         curl_easy_cleanup((CURL *)THIS(e_http));
@@ -2111,23 +2177,7 @@ void L_curl_multi_cleanup(SV *m_http=NULL)
         CURLM *m = (CURLM *)THIS(m_http);
         //printf("multi_cleanup: %p\n", m);
         // go via DESTROY, as we have to destroy SV's too
-#if (LIBCURL_VERSION_NUM >= 0x080400)
-        CURL **e = curl_multi_get_handles(m);
-        if(e){
-            //printf("multi_cleanup_multi_handles: %p, %p\n", m, e);
-            for(int i=0; e[i]; i++){
-                curl_multi_remove_handle(m, (CURL *)e[i]);
-                void *p = NULL;
-                int r = curl_easy_getinfo((CURL *)e[i], CURLINFO_PRIVATE, &p);
-                if(r == CURLE_OK && p && ((p_curl_easy *)p)->curle){
-                    SvREFCNT_dec(((p_curl_easy *)p)->curle);
-                }
-            }
-            curl_free(e);
-        }
-#else
-        croak("curl_multi_cleanup is not supported in this version of libcurl");
-#endif
+        multi_release_all(aTHX_ m);
         r = curl_multi_cleanup(m);
         if(r != CURLM_OK){
             warn("curl_multi_cleanup failed: %s, 0x%p", curl_multi_strerror(r), m);
@@ -2177,9 +2227,15 @@ void L_curl_multi_add_handle(SV *m_http=NULL, SV *e_http=NULL)
         if(!THISSvOK(e_http))
             XSRETURN_IV(CURLM_BAD_EASY_HANDLE);
         //printf("ADD 1: %p, %p, %d\n", (CURLM *)THIS(m_http), (CURL *)THIS(e_http), SvREFCNT(SvRV(e_http)));
+        void *p = NULL;
+        if(curl_easy_getinfo((CURL *)THIS(e_http), CURLINFO_PRIVATE, &p) != CURLE_OK || !p)
+            XSRETURN_IV(CURLM_BAD_EASY_HANDLE);
+        if(((p_curl_easy *)p)->multi)
+            XSRETURN_IV(CURLM_ADDED_ALREADY);
         int r = curl_multi_add_handle((CURLM *)THIS(m_http), (CURL *)THIS(e_http));
         if(r != CURLM_OK)
             XSRETURN_IV(r);
+        multi_link((p_curl_easy *)p, (CURLM *)THIS(m_http));
         SvREFCNT_inc(SvRV(e_http));
         //printf("ADD 2: %p, %p, %d\n", (CURLM *)THIS(m_http), (CURL *)THIS(e_http), SvREFCNT(SvRV(e_http)));
         XSRETURN_IV(r);
@@ -2198,7 +2254,9 @@ void L_curl_multi_remove_handle(SV *m_http=NULL, SV *e_http=NULL)
         int r = curl_multi_remove_handle((CURLM *)THIS(m_http), (CURL *)THIS(e_http));
         if(r != CURLM_OK)
             XSRETURN_IV(r);
-        if(rp == CURLE_OK && p){
+        // only a handle that is in this multi holds the reference add_handle took
+        if(rp == CURLE_OK && p && ((p_curl_easy *)p)->multi == (CURLM *)THIS(m_http)){
+            multi_unlink((p_curl_easy *)p);
             //printf("REMOVE: %p, %p, %p, %d, %p, %p, %d, %d\n", (CURLM *)THIS(m_http), (CURL *)THIS(e_http), p, rp, ((p_curl_easy *)p)->curle, SvRV(e_http), SvREFCNT(SvRV(e_http)), SvREFCNT(e_http));
             SvREFCNT_dec(SvRV(e_http));
         }
@@ -2373,28 +2431,18 @@ void L_curl_multi_wait(SV *m_http=NULL, SV *extrafds=NULL, int timeout=0, SV *nu
 void L_curl_multi_get_handles(SV *m_http=NULL)
     PPCODE:
         dTHX;
-#if (LIBCURL_VERSION_NUM >= 0x080400)
         dSP;
         if(!THISSvOK(m_http))
             XSRETURN_UNDEF;
-        CURL **e = curl_multi_get_handles((CURLM *)THIS(m_http));
-        if(!e)
-            XSRETURN_IV(CURLM_BAD_HANDLE);
+        CURLM *m = (CURLM *)THIS(m_http);
         AV *av = newAV();
-        for(int i=0; e[i]; i++){
-            void *p = NULL;
-            int r = curl_easy_getinfo(e[i], CURLINFO_PRIVATE, &p);
-            if(r != CURLE_OK || !p || !((p_curl_easy *)p)->curle)
+        for(p_curl_easy *p = in_multi; p; p = p->m_next){
+            if(p->multi != m || !p->curle)
                 continue;
-            SvREFCNT_inc(((p_curl_easy *)p)->curle);
-            av_push(av, newRV_inc(((p_curl_easy *)p)->curle));
+            av_push(av, newRV_inc(p->curle));
         }
-        curl_free(e);
         ST(0) = sv_2mortal(newRV_noinc((SV *)av));
         XSRETURN(1);
-#else
-        croak("curl_multi_get_handles is not supported in this version of libcurl");
-#endif
 
 
 MODULE = utils::curl                PACKAGE = http::curl::multi             PREFIX = M_
@@ -2411,24 +2459,7 @@ void M_DESTROY(SV *m_http=NULL)
         CURLM *m = (CURLM *)THIS(m_http);
         //printf("destroy_multi: %p\n", m);
         // get all handles and remove them
-#if (LIBCURL_VERSION_NUM >= 0x080400)
-        CURL **e = curl_multi_get_handles(m);
-        if(e){
-            //printf("destroy_multi_handles: %p, %p\n", m, e);
-            for(int i=0; e[i]; i++){
-                //printf("destroy_multi_remove_handle: %p, %p\n", m, e[i]);
-                curl_multi_remove_handle(m, (CURL *)e[i]);
-                void *p = NULL;
-                int r = curl_easy_getinfo((CURL *)e[i], CURLINFO_PRIVATE, &p);
-                if(r == CURLE_OK && p && ((p_curl_easy *)p)->curle){
-                    SvREFCNT_dec(((p_curl_easy *)p)->curle);
-                }
-            }
-            curl_free(e);
-        }
-#else
-        croak("DESTROY: curl_multi_get_handles is not supported in this version of libcurl");
-#endif
+        multi_release_all(aTHX_ m);
         int r = curl_multi_cleanup(m);
         if(r != CURLM_OK){
             warn("curl_multi_cleanup failed: %s, 0x%p", curl_multi_strerror(r), (CURLM *)THIS(m_http));
@@ -2453,53 +2484,16 @@ void E_DESTROY(SV *e_http=NULL)
         // fetch ptr to private
         void *p = NULL;
         int r = curl_easy_getinfo(c, CURLINFO_PRIVATE, &p);
+        if(r == CURLE_OK && p)
+            multi_leave((p_curl_easy *)p, c);
         if(p)
             curl_easy_setopt(c, CURLOPT_PRIVATE, NULL);
         // cleanup
         curl_easy_cleanup(c);
         // free ptr
         if(r == CURLE_OK && p){
-            //printf("destroy_easy_cbs: %p, %p, %d, %p, %p\n", c, p, SvREFCNT(SvRV(e_http)), SvRV(e_http), ((p_curl_easy *)p)->curle);
-            // clear possible CURLOPT_ERRORBUFFER
-            if(((p_curl_easy *)p)->errbuffer){
-                //printf("destroy_easy_errbuffer: %p, %p\n", c, p);
-                SvREFCNT_dec(((p_curl_easy *)p)->errbuffer);
-                ((p_curl_easy *)p)->errbuffer = NULL;
-            }
-            if(((p_curl_easy *)p)->postfields){
-                //printf("destroy_easy_postfields: %p, %p\n", c, p);
-                SvREFCNT_dec(((p_curl_easy *)p)->postfields);
-                ((p_curl_easy *)p)->postfields = NULL;
-            }
-            if(((p_curl_easy *)p)->private){
-                //printf("destroy_easy_private: %p, %p\n", c, p);
-                SvREFCNT_dec(((p_curl_easy *)p)->private);
-                ((p_curl_easy *)p)->private = NULL;
-            }
-            if(((p_curl_easy *)p)->curlu){
-                //printf("destroy_easy_curlu: %p, %p\n", c, p);
-                SvREFCNT_dec(((p_curl_easy *)p)->curlu);
-                ((p_curl_easy *)p)->curlu = NULL;
-            }
-            if(((p_curl_easy *)p)->fd_stderr_sv){
-                //printf("destroy_easy_fd_stderr_sv: %p, %p\n", c, p);
-                SvREFCNT_dec(((p_curl_easy *)p)->fd_stderr_sv);
-                ((p_curl_easy *)p)->fd_stderr_sv = NULL;
-            }
-            if(((p_curl_easy *)p)->headers_slist){
-                //printf("destroy_easy_headers_slist: %p, %p\n", (CURL *)THIS(e_http), p);
-                curl_slist_free_all(((p_curl_easy *)p)->headers_slist);
-                ((p_curl_easy *)p)->headers_slist = NULL;
-            }
+            easy_release(aTHX_ (p_curl_easy *)p);
             ((p_curl_easy *)p)->curle = NULL; // we're about to free ourself (DESTROY SV)
-            for(int f=0; f<MAX_CB; f++){
-                p_curl_cb *cbe = &((p_curl_easy *)p)->cbs[f];
-                //printf("destroy_easy_cb: %d, %p, %p\n", f, cbe->cb, cbe->cd);
-                if(cbe->cb)
-                    SvREFCNT_dec(cbe->cb);
-                if(cbe->cd)
-                    SvREFCNT_dec(cbe->cd);
-            }
             Safefree(p);
         }
         //printf("after_destroy_easy: %p\n", c);
@@ -2662,7 +2656,7 @@ void W_curl_ws_meta(SV *ws_http=NULL)
         hv_store(rh, "flags"    ,5,newSViv(w->flags)     ,0);
         hv_store(rh, "offset"   ,6,newSViv(w->offset)    ,0);
         hv_store(rh, "bytesleft",9,newSViv(w->bytesleft) ,0);
-        ST(0) = sv_2mortal(newRV_inc((SV*)rh));
+        ST(0) = sv_2mortal(newRV_noinc((SV*)rh));
         XSRETURN(1);
 
 void W_curl_ws_recv(SV *ws_http=NULL, SV *data=&PL_sv_undef, IV max_sz=1, SV *hv_meta=NULL)
@@ -2677,7 +2671,8 @@ void W_curl_ws_recv(SV *ws_http=NULL, SV *data=&PL_sv_undef, IV max_sz=1, SV *hv
         const struct curl_ws_frame *w = NULL;
         SV *buf = (SV*)sv_2mortal((SV*)newSV(max_sz));
         SvPOK_only(buf);
-        r = curl_ws_recv((CURL *)THIS(ws_http), SvPVX(buf), max_sz, &recv_sz, &w);
+        // metap is const since libcurl 8, not in 7.x: void * fits both
+        r = curl_ws_recv((CURL *)THIS(ws_http), SvPVX(buf), max_sz, &recv_sz, (void *)&w);
         if(r != CURLE_OK)
             XSRETURN_IV(r);
         SvCUR_set(buf, recv_sz);
@@ -2685,9 +2680,8 @@ void W_curl_ws_recv(SV *ws_http=NULL, SV *data=&PL_sv_undef, IV max_sz=1, SV *hv
             if(!SvOK(data)){
                 sv_setsv(data, buf);
             } else {
+                // buf is mortal, FREETMPS frees it
                 sv_catsv_nomg(data, buf);
-                SvREFCNT_dec(buf);
-                buf = NULL;
             }
         }
         if(hv_meta && w){
@@ -2696,7 +2690,7 @@ void W_curl_ws_recv(SV *ws_http=NULL, SV *data=&PL_sv_undef, IV max_sz=1, SV *hv
             hv_store(rh, "flags"    ,5,newSViv(w->flags)     ,0);
             hv_store(rh, "offset"   ,6,newSViv(w->offset)    ,0);
             hv_store(rh, "bytesleft",9,newSViv(w->bytesleft) ,0);
-            sv_setsv(hv_meta, newRV_inc((SV*)rh));
+            sv_setsv(hv_meta, sv_2mortal(newRV_inc((SV*)rh)));
         }
         XSRETURN_IV(r);
 

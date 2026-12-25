@@ -1,4 +1,4 @@
-use Test::More tests => 33;
+use Test::More tests => 37;
 use strict; use warnings;
 
 use FindBin;
@@ -83,8 +83,13 @@ is($nr_left, 1, 'http::curl_multi_info_read(): return value ok: nr_left=1');
 my $ri7 = http::curl_multi_info_read($r, $nr_left);
 $info{$ri7->{easy_handle}} = $ri7;
 is($nr_left, 0, 'http::curl_multi_info_read(): return value ok: nr_left=0');
+# done, but still added until removed (libcurl < 8.10 left these out)
 my $handles_2 = http::curl_multi_get_handles($r);
-is_deeply($handles_2, [], 'http::curl_multi_get_handles(): return value ok: empty');
+is_deeply($handles_2, [$s, $t], 'http::curl_multi_get_handles(): return value ok: done, still added');
+is(http::curl_multi_remove_handle($r, $s), http::CURLM_OK(), 'http::curl_multi_remove_handle(): return value ok');
+is_deeply(http::curl_multi_get_handles($r), [$t], 'http::curl_multi_get_handles(): return value ok: one removed');
+is(http::curl_multi_remove_handle($r, $s), http::CURLM_OK(), 'http::curl_multi_remove_handle(): a second time, return value ok');
+is(http::curl_multi_add_handle($r, $t), http::CURLM_ADDED_ALREADY(), 'http::curl_multi_add_handle(): already added');
 my $e = http::curl_multi_cleanup($r);
 is($e, http::CURLM_OK(), 'http::curl_multi_cleanup(): return value ok');
 is($r, undef, 'http::curl_multi_cleanup(): return ok: cleanup undef');
