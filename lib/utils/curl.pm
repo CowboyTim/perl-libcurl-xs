@@ -4,16 +4,14 @@ use strict; use warnings;
 
 our $VERSION = '0.2';
 
-require DynaLoader;
-our @ISA = qw(DynaLoader);
+use parent qw(DynaLoader);
 __PACKAGE__->bootstrap($VERSION);
 
 sub dl_load_flags { 0x01 } # RTLD_LAZY
 
 package http;
 
-require Exporter;
-our @ISA = qw(Exporter);
+use parent qw(Exporter);
 our @EXPORT      = qw();
 our @EXPORT_OK   = qw(
 );
